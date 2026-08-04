@@ -51,6 +51,7 @@ const tableNameToTimeFilterColumn: Record<BatchTableNames, string> = {
   dataset_run_items: "createdAt",
   dataset_items: "createdAt", // TODO: flip to validFrom once we write in new format
   audit_logs: "createdAt",
+  prompts: "createdAt",
 };
 const tableNameToTimeFilterColumnCh: Record<BatchTableNames, string> = {
   scores: "timestamp",
@@ -63,6 +64,7 @@ const tableNameToTimeFilterColumnCh: Record<BatchTableNames, string> = {
   dataset_run_items: "createdAt",
   dataset_items: "createdAt",
   audit_logs: "createdAt",
+  prompts: "createdAt",
 };
 const isGenerationTimestampFilter = (
   filter: FilterCondition,
@@ -554,21 +556,23 @@ export const getDatabaseReadStreamPaginated = async ({
       // Export dataset runs with their aggregated metrics (latency, cost,
       // run-item count). The datasetId is passed as a filter condition from the
       // UI so that only runs belonging to the current dataset are exported.
+      // Extract datasetId from the filter array (injected by the UI).
+      const datasetIdFilter = filter?.find((f) => f.column === "datasetId");
+      const datasetId =
+        datasetIdFilter && "value" in datasetIdFilter
+          ? String(datasetIdFilter.value)
+          : undefined;
+
+      if (!datasetId) {
+        // Throw eagerly (not inside the lazy query delegate) so the job
+        // fails fast with a clear error.
+        throw new Error(
+          "dataset_runs export requires a datasetId filter condition",
+        );
+      }
+
       return new DatabaseReadStream<unknown>(
         async (pageSize: number, offset: number) => {
-          // Extract datasetId from the filter array (injected by the UI).
-          const datasetIdFilter = filter?.find((f) => f.column === "datasetId");
-          const datasetId =
-            datasetIdFilter && "value" in datasetIdFilter
-              ? String(datasetIdFilter.value)
-              : undefined;
-
-          if (!datasetId) {
-            throw new Error(
-              "dataset_runs export requires a datasetId filter condition",
-            );
-          }
-
           // Build the filter list for ClickHouse queries, excluding the
           // synthetic datasetId filter (it's passed as a dedicated param) and
           // appending the createdAt cutoff.
@@ -601,12 +605,24 @@ export const getDatabaseReadStreamPaginated = async ({
           // Phase 3: merge rows + metrics into flat export records.
           return rows.map((row) => {
             const metric = metrics.find((m) => m.id === row.id);
+
+            // ClickHouse stores run metadata as a JSON string; parse it so
+            // JSON/JSONL exports contain structured data like other tables.
+            let metadata: unknown = row.metadata;
+            if (typeof row.metadata === "string") {
+              try {
+                metadata = JSON.parse(row.metadata);
+              } catch {
+                // keep the raw string if it is not valid JSON
+              }
+            }
+
             return {
               id: row.id,
               name: row.name,
               description: row.description,
               createdAt: row.createdAt,
-              metadata: row.metadata,
+              metadata,
               countRunItems: metric?.countRunItems ?? 0,
               avgLatency: metric?.avgLatency ?? null,
               avgTotalCost: metric?.avgTotalCost ?? null,
@@ -732,6 +748,44 @@ export const getDatabaseReadStreamPaginated = async ({
             action: log.action,
             before: log.before,
             after: log.after,
+          }));
+        },
+        env.BATCH_EXPORT_PAGE_SIZE,
+        rowLimit,
+      );
+    }
+    case "prompts": {
+      // Export all prompt versions of the project. Filters are not applied
+      // (consistent with audit_logs); the UI warns users accordingly.
+      return new DatabaseReadStream<unknown>(
+        async (pageSize: number, offset: number) => {
+          const prompts = await prisma.prompt.findMany({
+            where: {
+              projectId: projectId,
+              createdAt: {
+                lt: cutoffCreatedAt,
+              },
+            },
+            orderBy: {
+              createdAt: "desc",
+            },
+            skip: offset,
+            take: pageSize,
+          });
+
+          return prompts.map((prompt) => ({
+            id: prompt.id,
+            name: prompt.name,
+            version: prompt.version,
+            type: prompt.type,
+            prompt: prompt.prompt,
+            labels: prompt.labels,
+            tags: prompt.tags,
+            config: prompt.config,
+            commitMessage: prompt.commitMessage,
+            createdAt: prompt.createdAt,
+            updatedAt: prompt.updatedAt,
+            createdBy: prompt.createdBy,
           }));
         },
         env.BATCH_EXPORT_PAGE_SIZE,
